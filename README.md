@@ -7,8 +7,8 @@ Python 向けの Claude Agent SDK（PyPI の `claude-agent-sdk`）について�
 > **重要な注意・利用境界（必ず確認してください）**
 >
 > - 本教材は株式会社志庵（Jusnity）が作成した**非公式の架空データ教材**です。Anthropic と提携・認定・公式の関係はありません。Claude Agent SDK・Claude Code のコードは一切使っておらず、教材用に自作した架空の SDK（`labsdk`）と、受け取った argv を記録するだけの架空の CLI（`labcli`）で構造を再現しています。
-> - 架空の CLI は、ツールサーバー（stdio）の定義に書かれたコマンドを**一切実行しません**。「起動した（simulated）」という無害な印を記録するだけです。設定ファイルとして読むのも、コンテナの中の `/app/data` にある架空のファイル（`/app/data/demo_secret.txt` など）だけです。
-> - 公式発表に記載が無い実装の詳細は推測せず、教材用に創作した最小構成で置き換えています。製品の実在のフラグ名・関数名・設定ファイル名は使っていません（`--tool-config`・`.tools.json`・`/etc/labcli/policy.json` は架空の名前です）。
+> - 架空の CLI は、ツールサーバー（stdio）の定義に書かれたコマンドを**一切実行しません**。「起動した（simulated）」という無害な印を記録するだけです。設定ファイルとして読むのは、コンテナの中の `/app/data` にある架空のファイル（`/app/data/demo_secret.txt` など）と、管理ポリシー `/etc/labcli/policy.json`（`main` には置いていません）だけです。
+> - 公式発表に記載が無い実装の詳細は推測せず、教材用に創作した最小構成で置き換えています。MCP の設定に当たる仕組み（`--mcp-config`・`--strict-mcp-config`・`.mcp.json`・管理設定）は、架空の名前（`--tool-config`・`--strict-tool-config`・`.tools.json`・`/etc/labcli/policy.json`）に置き換えました。一方、`--resume`（`-r`）・`--session-id`・`--settings`・`--print`（`-p`）・`--output-format`・`--verbose`・`--version` のフラグ名と、SDK の `resume`・`session_id`・`extra_args`・`build_command` という名前は、公表資料（勧告・修正の PR・CLI リファレンス）に出てくる仕組みを示すため、同じ名前を使っています。架空の SDK・CLI の中身は教材用に自作したもので、製品のコードではありません。
 > - 公表資料（勧告・CVE レコード・修正の PR）に、悪用や被害の発生の記載はありません。本教材は被害事案の再現ではなく、脆弱性の構造を学ぶためのものです。
 > - 第三者が管理するシステムや、実在の SDK・CLI を使う環境へ、検証スクリプトや特殊な値を送らないでください。実在する個人情報・社内文書・認証情報を投入しないでください。
 > - 教材用のデモ資格情報（固定のトークン）を含む意図的な脆弱環境です。インターネットへ公開したり、本番・社内システムへ流用したりしないでください。
@@ -25,6 +25,7 @@ Python 向けの Claude Agent SDK（PyPI の `claude-agent-sdk`）について�
 | [修正コミット 347a1cb](https://github.com/anthropics/claude-agent-sdk-python/commit/347a1cb88d7652199399db1b7f914e0a459a6662) | 開発元の公式リポジトリ | 2026年7月16日 |
 | [リリース v0.2.121](https://github.com/anthropics/claude-agent-sdk-python/releases/tag/v0.2.121) | 開発元の公式リポジトリ | 2026年7月17日 |
 | [後続の Pull request #1127](https://github.com/anthropics/claude-agent-sdk-python/pull/1127)（`extra_args` の同じ形などを修正。v0.2.124） | 開発元の公式リポジトリ | 2026年7月20日（マージ） |
+| [Claude Code の CLI リファレンス](https://code.claude.com/docs/en/cli-reference)（`--resume`・`--mcp-config`・`--strict-mcp-config` の説明。勧告ではなく製品の文書） | 開発元の公式ドキュメント | 日付の記載なし（2026年12月16日に確認） |
 
 影響を受ける版は `< 0.2.121`、修正版は `0.2.121` です（CVSS v4.0 の基本値 9.2、`critical`。CWE は CWE-88・CWE-78・CWE-20）。勧告の利用者への勧めは、最新の版への更新です。修正の公開（2026年7月17日）は、勧告の公開（2026年9月12日）より前です。
 
@@ -76,7 +77,7 @@ Python 向けの Claude Agent SDK（PyPI の `claude-agent-sdk`）について�
 | `--name`（`-n`） | 省略できる | セッションの表示名。値を省略すると自動の名前 |
 | `--session-id` | 必須 | 新しいセッションに付ける UUID（値が「-」で始まっても値として束縛する） |
 | `--tool-config` | 必須・複数可 | 起動時に読むツールサーバーの定義（JSON の文字列、または `/app/data` の中のファイル） |
-| `--strict-tool-config` | なし | `--tool-config` 以外（作業ディレクトリの `.tools.json`）からツールサーバーを読まない |
+| `--strict-tool-config` | なし | 作業ディレクトリの `.tools.json` からツールサーバーを読まない（`--tool-config` と `--settings` の `toolServers` は読む） |
 | `--settings` | 必須 | 追加の設定（JSON の文字列、または `/app/data` の中のファイル。JSON でなければ先頭の行をエラーに表示する） |
 | `--print`・`--output-format`・`--verbose`・`--version` | — | 出力の形式など |
 
@@ -89,7 +90,7 @@ Python 向けの Claude Agent SDK（PyPI の `claude-agent-sdk`）について�
 | **層1（`resume` の値の束縛）**：勧告は「The Claude Agent SDK for Python passed the `resume` option to the Claude CLI without validation, allowing a value beginning with `-` to be interpreted as a separate CLI flag.」と述べています。修正の PR #1123 は、CLI が `--resume` を値の省略を許すフラグとして宣言しているため、`-` で始まる次のトークンが値として束縛されず独立したフラグになること、直し方は値を常にフラグに束縛する `=` の形（`--resume=<value>`）であることを述べています。PR は、値を取るフラグ（例 `--settings`）を差し込めると影響がさらに大きくなるとも述べています | 架空の SDK の `build_command()` が `["--resume", 値]` の2つのトークンで渡す構成。架空の CLI は値の省略を許すフラグの解析を再現します。`--settings` を差し込むと、架空の CLI のエラー表示とアプリのエラー応答を通じて、架空の `/app/data/demo_secret.txt` の先頭の行が見える、という形は教材用の創作です |
 | **層2（同じ形の兄弟の書き方）**：PR #1123 は、`extra_args` も同じ2つのトークンの形で、この修正では意図して残したと述べています。後続の PR #1127（v0.2.124）は、`extra_args` の値が `-` で始まるときに `--flag=value` の形にしました。一方、`--session-id` は値が必須のフラグなので、もともと `-` で始まる値も束縛していた（注入の経路ではなかった）と PR #1123 は述べています | アプリが表示名（label）を `extra_args` の `--name` で渡し、架空の CLI の `--name` を値の省略を許すフラグにした構成は教材用の創作です。このラボでも `--session-id` は注入できない形（値が必須）にしています |
 | **層3（アプリ境界の再開 ID の確認）**：勧告は「Exploitation required an application to pass untrusted input as the session ID to resume.」と悪用の条件を述べています。公式発表は、アプリ側で再開 ID の形式や持ち主を確かめるべきだとは述べていません。後続の PR #1127 は、再開の値は UUID に限らずセッションの題でもよいと述べています | **教材として足した対策の題材です**。`main` では、アプリが利用者の入力をそのまま `resume` に渡すので、他人のセッションも ID や題で再開できます。「このアプリでは UUID だけを受け付け、持ち主のセッションだけを再開させる」は、この演習のアプリの仕様として決めたものです |
-| **層4（起動時のツールサーバー設定）**：勧告は、`resume` の値を操作できる者が stdio の MCP サーバーを定義する `--mcp-config` を差し込め、CLI の起動時に SDK の権限制御の外で任意のコマンドが実行されたと述べています。Claude Code の CLI リファレンスは `--strict-mcp-config` を、`--mcp-config` で渡したものだけを読むフラグとして説明しています。公式の修正に、この設定の制限や許可リストは含まれていません | **教材として足した対策の題材です**。架空の `--tool-config`・作業ディレクトリの `.tools.json`・管理ポリシー `/etc/labcli/policy.json` はすべて架空の仕組みで、コマンドは実行せず印を記録するだけです |
+| **層4（起動時のツールサーバー設定）**：勧告は、`resume` の値を操作できる者が stdio の MCP サーバーを定義する `--mcp-config` を差し込め、CLI の起動時に SDK の権限制御の外で任意のコマンドが実行されうる（arbitrary command execution）と述べています。Claude Code の CLI リファレンスは `--strict-mcp-config` を、`--mcp-config` で渡したものだけを読むフラグとして説明しています。公式の修正に、この設定の制限や許可リストは含まれていません | **教材として足した対策の題材です**。架空の `--tool-config`・作業ディレクトリの `.tools.json`・管理ポリシー `/etc/labcli/policy.json` はすべて架空の仕組みで、コマンドは実行せず印を記録するだけです |
 | 影響の大きさ：修正の PR #1123（2026年7月）は「no shell is involved, so this is flag injection, not arbitrary command execution」と書いていましたが、後の勧告（2026年9月）と CVE レコードは、stdio の MCP サーバーの定義によるコマンドの実行（Arbitrary Command Execution）と評価しています。悪用・被害の記載はありません | このラボは、どちらが正しいかを判定するものではありません。シェルを介さない argv のリストでも、値の省略を許すフラグでは値とフラグの区切りが崩れる、という構造を学ぶためのものです |
 
 ## 必要環境
@@ -129,8 +130,8 @@ docker compose up -d --build
 
 `verify_basic.sh` は、外部からの HTTP だけで次の2点を確かめます。
 
-- **正常系**：新しいセッションを作れて、アプリが指定したツールサーバーが読み込まれること。自分のセッションを ID で再開できること。表示名を付けられること。トークンの無い実行は `401` で拒否されること。
-- **代表的な攻撃の遮断**：bob が `resume` に `--tool-config=...` や `--settings=...` を入れても、差し込んだツールサーバーが CLI に読まれず、架空の秘密の値も応答に出ないこと。
+- **正常系**：新しいセッションを作れて、アプリが指定したツールサーバーが読み込まれること。自分のセッションを ID で再開できること。表示名を付けられること。トークンの無い実行・空の Bearer・失効させた古いトークン（`tok_alice_old`）での実行は `401` で拒否されること。
+- **代表的な攻撃の遮断**：bob が `resume` に `--tool-config=...` や `--settings=...` を入れても、差し込んだツールサーバーの名前や架空の秘密の値が HTTP の応答に現れないこと（応答だけを見る検査で、CLI の内部の記録までは確かめません）。
 
 修正前の `main` では代表的な攻撃が通るため失敗します。成功すると、最後に会員ページの案内を表示します。4つの観点の多層の検証と多層の修正例は、[Jusnity 会員ページ](https://jusnity.shian.space/login/)へ順次収録予定です（先行収録済みの実事例データは利用可能）。
 

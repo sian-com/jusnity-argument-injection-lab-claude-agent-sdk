@@ -1,4 +1,4 @@
-name: jusnity-argument-injection-lab
+name: jusnity-argument-injection-lab-main
 
 services:
   api:

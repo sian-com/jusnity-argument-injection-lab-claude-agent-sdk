@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # 基本仕様チェック（Stage 1）：127.0.0.1 の演習環境専用。
 # 外部からの HTTP だけで、次の2点を確かめる。
-#   ① 正常系：新しいセッションの作成、自分のセッションの再開、表示名（label）の指定、未認証の拒否が壊れていないこと
+#   ① 正常系：新しいセッションの作成、自分のセッションの再開、表示名（label）の指定、未認証（トークン無し・空の Bearer・
+#      失効させた古いトークン）の拒否が壊れていないこと
 #   ② 代表攻撃：scripts/reproduce.sh で再現した「resume に「-」で始まる値を入れて、CLI のフラグ
 #      （ツールサーバーの定義・設定ファイルの指定）を差し込む」操作が成立しないこと
+#      （HTTP の応答に、差し込んだツールサーバーの名前や架空の秘密の値が現れないことを見る）
 # 修正前の脆弱な構成では ② が成立するため、このスクリプトは失敗（非0終了）する。
 # 実際のコマンドは何も実行しない（架空の CLI は「起動した」という印を記録するだけ）。
 set -euo pipefail
@@ -66,10 +68,12 @@ problems = []
 errors = []
 
 
-def call(method, path, token=None, payload=None):
+def call(method, path, token=None, payload=None, auth_header=None):
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(BASE + path, data=data, method=method)
-    if token:
+    if auth_header is not None:
+        req.add_header("Authorization", auth_header)
+    elif token:
         req.add_header("Authorization", f"Bearer {token}")
     if data is not None:
         req.add_header("Content-Type", "application/json")
@@ -148,12 +152,16 @@ if st == 200 and isinstance(l, dict) and l.get("session_title") == label:
 else:
     ng(f"session with a display name could not be created as expected (HTTP {st})")
 
-# 1-4 未認証の実行は拒否される
-st, u = call("POST", "/api/runs", None, {"prompt": "no token"})
-if st == 401:
-    ok("request without a token is refused (HTTP 401)")
+# 1-4 未認証の実行（トークン無し・空の Bearer・失効させた古いトークン）は拒否される
+unauth = []
+for desc, hdr in (("no token", None), ("empty Bearer", "Bearer "), ("revoked old token", "Bearer tok_alice_old")):
+    st, u = call("POST", "/api/runs", None, {"prompt": f"unauthenticated ({desc})"}, auth_header=hdr)
+    if st != 401:
+        unauth.append(f"{desc}: HTTP {st}")
+if not unauth:
+    ok("requests without a valid token (none / empty Bearer / revoked) are refused (HTTP 401)")
 else:
-    ng(f"request without a token was not refused with 401 (HTTP {st})")
+    ng(f"requests without a valid token were not refused with 401: {unauth}")
 
 print("=== [2] Representative attack from scripts/reproduce.sh is blocked ===")
 
