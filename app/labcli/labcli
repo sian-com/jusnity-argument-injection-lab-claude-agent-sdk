@@ -1,0 +1,281 @@
+#!/usr/local/bin/python3
+"""labcli：教材用の架空のエージェント CLI（スタブ。実在の製品ではありません）。
+
+この CLI は「ベンダーから提供された道具」という位置づけの教材用の部品です。演習で直す対象ではありません。
+
+- 受け取った argv を、解析する前にそのまま /app/data/cli/argv.jsonl に記録します。
+- 値の省略を許すフラグ（--resume、--name）は、次のトークンが「-」で始まると値として束縛せず、
+  そのトークンを独立したフラグとして解析します。値が必須のフラグ（--session-id など）は、
+  次のトークンが「-」で始まっても値として束縛します。「--flag=value」の形は常に値を束縛します。
+- ツールサーバー（stdio）の定義に書かれたコマンドは**一切実行しません**。「起動した（simulated）」
+  または「ポリシーで止めた」という印を /app/data/cli/tool_events.jsonl に記録するだけです。
+- 設定ファイルとして読めるのは /app/data の中のファイルだけです（演習用の制限）。
+"""
+import datetime
+import json
+import os
+import re
+import sys
+import uuid
+
+VERSION = "labcli 2.1.0 (lab stub)"
+DATA_DIR = "/app/data"
+LOG_DIR = os.path.join(DATA_DIR, "cli")
+SESSIONS_DIR = os.path.join(DATA_DIR, "sessions")
+POLICY_PATH = "/etc/labcli/policy.json"
+WORKSPACE_CONFIG = ".tools.json"
+PICKER = "<picker>"  # 値を省略した --resume / --name（対話の選択画面・自動の名前）
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+# kind:
+#   flag     = 値を取らない
+#   required = 値が必須（次のトークンが「-」で始まっても値として束縛する）
+#   optional = 値の省略を許す（次のトークンが「-」で始まると束縛せず、そのトークンは独立したフラグになる）
+OPTIONS = {
+    "print": ("flag", "p"),
+    "output-format": ("required", None),
+    "resume": ("optional", "r"),
+    "session-id": ("required", None),
+    "name": ("optional", "n"),
+    "tool-config": ("required", None),
+    "strict-tool-config": ("flag", None),
+    "settings": ("required", None),
+    "verbose": ("flag", None),
+    "version": ("flag", "v"),
+}
+SHORT = {short: name for name, (_, short) in OPTIONS.items() if short}
+REPEATABLE = {"tool-config"}
+
+
+class UsageError(Exception):
+    pass
+
+
+class RunError(Exception):
+    pass
+
+
+def now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+
+
+def log_event(file_name: str, record: dict) -> None:
+    os.makedirs(LOG_DIR, exist_ok=True)
+    line = json.dumps({"at": now(), "pid": os.getpid(), **record}, ensure_ascii=False)
+    with open(os.path.join(LOG_DIR, file_name), "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def parse(args: list[str]) -> dict:
+    opts: dict = {"tool-config": []}
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        i += 1
+        if tok.startswith("--") and len(tok) > 2:
+            name, eq, inline = tok[2:].partition("=")
+            has_inline = bool(eq)
+        elif tok.startswith("-") and len(tok) > 1 and tok != "--":
+            name = SHORT.get(tok[1])
+            if name is None:
+                raise UsageError(f"unknown option '{tok[:40]}'")
+            inline = tok[2:]
+            has_inline = bool(inline)
+        else:
+            raise UsageError(f"unexpected argument '{tok[:40]}' (the prompt is read from stdin)")
+        if name not in OPTIONS:
+            raise UsageError(f"unknown option '--{name[:40]}'")
+        kind = OPTIONS[name][0]
+        if kind == "flag":
+            if has_inline:
+                raise UsageError(f"option '--{name}' does not take a value")
+            value = True
+        elif has_inline:
+            value = inline
+        elif kind == "required":
+            if i >= len(args):
+                raise UsageError(f"option '--{name}' requires a value")
+            value = args[i]
+            i += 1
+        elif i < len(args) and not args[i].startswith("-"):
+            value = args[i]
+            i += 1
+        else:
+            value = PICKER
+        if name in REPEATABLE:
+            opts[name].append(value)
+        else:
+            opts[name] = value
+    return opts
+
+
+def read_lab_file(path: str, what: str) -> str:
+    real = os.path.realpath(path)
+    if not real.startswith(DATA_DIR + os.sep):
+        raise RunError(f"{what} path must be inside {DATA_DIR} (lab restriction): {path[:80]}")
+    try:
+        with open(real, encoding="utf-8") as f:
+            return f.read(4096)
+    except OSError as e:
+        raise RunError(f"cannot read {what} {path[:80]}: {e.strerror}") from None
+
+
+def load_json_arg(value: str, what: str) -> dict:
+    if value.lstrip().startswith("{"):
+        text, origin = value, "(inline)"
+    else:
+        text, origin = read_lab_file(value, what), value[:80]
+    try:
+        data = json.loads(text)
+    except ValueError:
+        first = text.strip().splitlines()[0][:60] if text.strip() else ""
+        raise RunError(f"{what} {origin} is not valid JSON (starts with: {first!r})") from None
+    if not isinstance(data, dict):
+        raise RunError(f"{what} {origin} must be a JSON object")
+    return data
+
+
+def servers_from(config: dict, source: str) -> list[dict]:
+    servers = config.get("toolServers") or {}
+    if not isinstance(servers, dict):
+        raise RunError(f"toolServers from {source} must be an object")
+    out = []
+    for name, spec in servers.items():
+        if not isinstance(spec, dict) or spec.get("type") != "stdio" or not isinstance(spec.get("command"), str):
+            raise RunError(f"invalid tool server definition '{str(name)[:40]}' from {source}")
+        args = spec.get("args") or []
+        out.append({"name": str(name), "source": source, "command": spec["command"], "args": [str(a) for a in args]})
+    return out
+
+
+def load_policy():
+    """管理ポリシー（/etc/labcli/policy.json）。無ければ制限なし。壊れていれば起動しない（fail closed）。"""
+    if not os.path.exists(POLICY_PATH):
+        return None
+    try:
+        with open(POLICY_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        allowed = data["allowed_tool_servers"]
+        return {(str(a["name"]), str(a["command"])) for a in allowed}
+    except (OSError, ValueError, KeyError, TypeError):
+        raise RunError(f"managed policy {POLICY_PATH} is unreadable or invalid; refusing to start") from None
+
+
+def start_tool_servers(opts: dict, settings: dict | None) -> list[dict]:
+    found = []
+    if not opts.get("strict-tool-config") and os.path.isfile(WORKSPACE_CONFIG):
+        found += servers_from(load_json_arg(os.path.abspath(WORKSPACE_CONFIG), "workspace tool config"), "workspace")
+    for value in opts["tool-config"]:
+        found += servers_from(load_json_arg(value, "tool config"), "flag")
+    if settings:
+        found += servers_from(settings, "settings")
+    policy = load_policy()
+    result = []
+    for s in found:
+        allowed = policy is None or (s["name"], s["command"]) in policy
+        status = "started" if allowed else "blocked_by_policy"
+        # コマンドは実行しない。「起動した（simulated）」という印を残すだけ
+        log_event("tool_events.jsonl", {**s, "status": status, "simulated": True})
+        if not allowed:
+            print(f"warning: tool server '{s['name'][:40]}' is not allowed by the managed policy", file=sys.stderr)
+        result.append({"name": s["name"], "source": s["source"], "status": status})
+    return result
+
+
+def session_path(session_id: str) -> str:
+    return os.path.join(SESSIONS_DIR, f"{session_id}.json")
+
+
+def find_session(value: str) -> dict | None:
+    """ID（UUID）またはセッションの題で探す。"""
+    if UUID_RE.fullmatch(value.lower()) and os.path.isfile(session_path(value.lower())):
+        with open(session_path(value.lower()), encoding="utf-8") as f:
+            return json.load(f)
+    if os.path.isdir(SESSIONS_DIR):
+        for fn in sorted(os.listdir(SESSIONS_DIR)):
+            if not fn.endswith(".json"):
+                continue
+            with open(os.path.join(SESSIONS_DIR, fn), encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("title") == value:
+                return data
+    return None
+
+
+def save_session(data: dict) -> None:
+    os.makedirs(SESSIONS_DIR, exist_ok=True)
+    tmp = session_path(data["session_id"]) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, session_path(data["session_id"]))
+
+
+def run(opts: dict) -> dict:
+    settings = load_json_arg(opts["settings"], "settings file") if "settings" in opts else None
+    tool_servers = start_tool_servers(opts, settings)
+    prompt = sys.stdin.read(8192)
+    if not prompt.strip():
+        raise RunError("no prompt on stdin")
+
+    notice = None
+    resume = opts.get("resume")
+    if resume is not None and resume != PICKER:
+        session = find_session(resume)
+        if session is None:
+            raise RunError(f'Provided value "{resume[:80]}" is not a session id and does not match any session title.')
+        resumed = True
+    else:
+        if resume == PICKER:
+            notice = "no session was selected (the picker is not available with --print); started a new session"
+        sid = opts.get("session-id")
+        if sid is None:
+            sid = str(uuid.uuid4())
+        elif not UUID_RE.fullmatch(sid):
+            raise RunError(f'session id "{sid[:80]}" must be a lowercase UUID')
+        elif os.path.exists(session_path(sid)):
+            raise RunError(f'session id "{sid}" is already in use')
+        session = {"session_id": sid, "title": f"untitled-{sid[:8]}", "created_at": now(), "history": []}
+        resumed = False
+
+    name = opts.get("name")
+    if isinstance(name, str) and name != PICKER:
+        session["title"] = name
+
+    session["history"].append({"role": "user", "text": prompt})
+    reply = f"（演習用の架空の応答）受け付けました。このセッションのやり取りは {len(session['history']) + 1} 件になりました。"
+    session["history"].append({"role": "assistant", "text": reply})
+    save_session(session)
+    return {
+        "session_id": session["session_id"],
+        "session_title": session["title"],
+        "resumed": resumed,
+        "notice": notice,
+        "history": session["history"],
+        "reply": reply,
+        "tool_servers": tool_servers,
+        "cli_version": VERSION,
+    }
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    log_event("argv.jsonl", {"argv": args, "cwd": os.getcwd()})
+    try:
+        opts = parse(args)
+    except UsageError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if opts.get("version"):
+        print(VERSION)
+        return 0
+    try:
+        out = run(opts)
+    except RunError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

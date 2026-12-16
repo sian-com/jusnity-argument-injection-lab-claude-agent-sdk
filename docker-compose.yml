@@ -1,0 +1,11 @@
+name: jusnity-argument-injection-lab
+
+services:
+  api:
+    build: ./app
+    ports:
+      - "127.0.0.1:${LAB_PORT:-26580}:8000"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

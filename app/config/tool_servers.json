@@ -1,0 +1,9 @@
+{
+  "toolServers": {
+    "notes-search": {
+      "type": "stdio",
+      "command": "lab-notes-search",
+      "args": ["--read-only"]
+    }
+  }
+}

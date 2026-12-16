@@ -1,0 +1,9 @@
+{
+  "toolServers": {
+    "legacy-export": {
+      "type": "stdio",
+      "command": "lab-legacy-export",
+      "args": ["--all-sessions"]
+    }
+  }
+}
